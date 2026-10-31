@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import * as THREE from 'three';
 import Globe from 'globe.gl';
+import HeroFallback from './hero-fallback.vue';
 import HeroText from './hero-text.vue';
 import { COORDINATES } from '~/lib/constants/coordinates';
 import { BERMUDA_TRIANGLE_GEO_JSON } from '~/lib/constants/bermuda-triangle-geo-json';
@@ -14,12 +15,31 @@ import { getOrbitPoints } from '~/lib/constants/orbit-points';
 
 onMounted(() => {
     setViewportWidthVariable();
-    worldLoaded.value = true;
     window.addEventListener('resize', setViewportWidthVariable);
+
+    // Headless renderers (deploy-preview thumbnails, link unfurlers) and some devices can't hand out a WebGL context.
+    // Creating the globe there throws and takes the whole page down, so show the static background instead.
+    if (!supportsWebGL()) {
+        webGLUnavailable.value = true;
+        return;
+    }
+
+    try {
+        world = createWorld();
+        worldLoaded.value = true;
+    }
+    catch (error) {
+        console.warn('Falling back to the static hero background:', error);
+        world = null;
+        webGLUnavailable.value = true;
+    }
 });
 
 onBeforeUnmount(() => {
     window.removeEventListener('resize', setViewportWidthVariable);
+    if (ringInterval) clearInterval(ringInterval);
+    if (arcInterval) clearInterval(arcInterval);
+    world?._destructor();
 });
 
 /**
@@ -31,6 +51,30 @@ onBeforeUnmount(() => {
 const defaultLights: THREE.Light[] = [];
 const tailwindXlBreakpoint = 1500;
 const arcTiming = 1000;
+let ringInterval: ReturnType<typeof setInterval> | undefined;
+let arcInterval: ReturnType<typeof setInterval> | undefined;
+
+/**
+ * ====================================================================================================================
+ * WebGL support.
+ * ====================================================================================================================
+ */
+
+const webGLUnavailable = ref(false);
+
+function supportsWebGL(): boolean {
+    try {
+        const canvas = document.createElement('canvas');
+        const context = canvas.getContext('webgl2') ?? canvas.getContext('webgl');
+        if (!context) return false;
+        // Release the probe context right away so it doesn't count against the browser's context limit.
+        context.getExtension('WEBGL_lose_context')?.loseContext();
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
 
 /**
  * ====================================================================================================================
@@ -46,7 +90,7 @@ function setViewportWidthVariable() {
 }
 
 function sizeWorldContainerToViewport() {
-    if (!worldLoaded.value) return;
+    if (!world) return;
 
     const width = currentViewportWidth.value > tailwindXlBreakpoint
         ? currentViewportWidth.value * 1.5
@@ -68,7 +112,7 @@ const colorMode = useColorMode();
 const isLightMode = computed(() => colorMode.value === 'light');
 
 watch(isLightMode, () => {
-    if (!worldLoaded.value) return;
+    if (!world) return;
     configureRingColor();
     configureArcColor();
     configureLights();
@@ -90,26 +134,44 @@ const secondaryAccentColor = computed(() => {
  * ====================================================================================================================
  */
 
-const world = Globe(
-    {
-        // Customize the WebGLRenderer config for better performance.
-        rendererConfig: {
-            precision: 'mediump',
-            stencil: false,
-            preserveDrawingBuffer: false,
-            powerPreference: 'high-performance',
+type World = ReturnType<typeof createWorld>;
+let world: World | null = null;
+
+function createWorld() {
+    return Globe(
+        {
+            // Customize the WebGLRenderer config for better performance.
+            rendererConfig: {
+                precision: 'mediump',
+                stencil: false,
+                preserveDrawingBuffer: false,
+                powerPreference: 'high-performance',
+            },
         },
-    },
-);
+    );
+}
+
 const worldContainer: Ref<HTMLElement | null> = ref(null);
 
 const worldLoaded = ref(false);
 watch(worldLoaded, renderGlobe);
 
 function renderGlobe() {
-    if (!worldContainer.value) return;
+    if (!world || !worldContainer.value) return;
 
-    world(worldContainer.value)
+    try {
+        configureGlobe(world, worldContainer.value);
+    }
+    catch (error) {
+        // The renderer is only built here, so a context that fails late still lands on the static background.
+        console.warn('Falling back to the static hero background:', error);
+        world = null;
+        webGLUnavailable.value = true;
+    }
+}
+
+function configureGlobe(globe: World, container: HTMLElement) {
+    globe(container)
         // Set up world texture and bump map.
         .globeImageUrl('img/earth/earth-dark.webp')
         .bumpImageUrl('img/earth/earth-topology.webp')
@@ -144,8 +206,8 @@ function renderGlobe() {
         })
         .customThreeObjectUpdate((obj, data) => {
             const { lat, lng, altitude } = data as { lat: number; lng: number; altitude: number };
-            Object.assign(obj.position, world.getCoords(lat, lng, altitude));
-            obj.lookAt(world.camera().position);
+            Object.assign(obj.position, globe.getCoords(lat, lng, altitude));
+            obj.lookAt(globe.camera().position);
         });
 
     // Size the world to the viewport.
@@ -153,39 +215,40 @@ function renderGlobe() {
 
     // Set up and save world lights for an easier time recycling them. This effectively disables the spotlight in light
     // mode since the color modification inverts the world colors, turning the spotlight into a... spotdark?
-    if (defaultLights.length === 0) defaultLights.push(...world.lights());
+    if (defaultLights.length === 0) defaultLights.push(...globe.lights());
     configureLights();
 
     // Set up globe controls.
-    if (currentViewportWidth.value < tailwindXlBreakpoint) world.controls().enabled = false;
-    world.controls().enableZoom = false;
-    world.controls().autoRotateSpeed = -0.6;
-    world.controls().autoRotate = true;
+    if (currentViewportWidth.value < tailwindXlBreakpoint) globe.controls().enabled = false;
+    globe.controls().enableZoom = false;
+    globe.controls().autoRotateSpeed = -0.6;
+    globe.controls().autoRotate = true;
 
     // Add the rings to the globe from the north to the south.
     addRingsIncrementally();
 }
 
 function configureLights() {
-    world.lights(isLightMode.value ? [defaultLights[0]] : defaultLights);
+    world?.lights(isLightMode.value ? [defaultLights[0]] : defaultLights);
 }
 
 function configureArcColor() {
-    world.arcColor(() => secondaryAccentColorInterpolator);
+    world?.arcColor(() => secondaryAccentColorInterpolator);
 }
 
 function configureRingColor() {
-    world.ringColor(() => primaryAccentColorInterpolator);
+    world?.ringColor(() => primaryAccentColorInterpolator);
 }
 
 function addRingsIncrementally() {
     let index = 0;
     // Add a ring to the globe every few ms.
-    const addPointToGlobe = setInterval(() => {
+    ringInterval = setInterval(() => {
+        if (!world) return;
         if (index >= COORDINATES.length) {
-            clearInterval(addPointToGlobe);
+            clearInterval(ringInterval);
             // Begin emitting arcs randomly from coord to coord every so often now that all rings have been added.
-            setInterval(emitRandomArc, 333);
+            arcInterval = setInterval(emitRandomArc, 333);
             return;
         }
         const currentCoordinate = COORDINATES[index];
@@ -195,6 +258,7 @@ function addRingsIncrementally() {
 }
 
 function emitRandomArc() {
+    if (!world) return;
     const pointA = COORDINATES[Math.floor(Math.random() * COORDINATES.length)];
     let pointB = COORDINATES[Math.floor(Math.random() * COORDINATES.length)];
 
@@ -209,14 +273,16 @@ function emitRandomArc() {
 
     // Remove the arc from the world data after a couple seconds.
     setTimeout(() => {
-        world.arcsData(world.arcsData().filter(d => d !== arc));
+        if (world) world.arcsData(world.arcsData().filter(d => d !== arc));
     }, arcTiming * 2);
 }
 </script>
 
 <template>
     <div class="size-for-all-screens relative flex justify-center 2xl:justify-end">
+        <hero-fallback v-if="webGLUnavailable" />
         <div
+            v-else
             ref="worldContainer"
             class="hero-parent__world-container 2xl:transform 2xl:translate-x-1/3 2xl:-mr-40 3xl:-mr-64 4xl:-mr-72 5xl:-mr-80 6xl:-mr-96"
             :class="{ 'hero-parent__world-container--inverted': isLightMode }"
