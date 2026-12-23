@@ -1,6 +1,6 @@
 /**
- * Re-cuts every resume thumbnail from its source art and re-records the
- * hashes.
+ * Re-cuts the resume thumbnails whose source art has changed and re-records
+ * the hashes.
  *
  *     bun run resume:thumbnails
  *
@@ -12,6 +12,10 @@
  * Thumbnails are a plain resize to a fixed width — no crop. Each keeps the
  * proportions of the art it came from, which is what the resume's stylesheet
  * expects (see `assets/css/resume.css`).
+ *
+ * A thumbnail whose art has not moved is left alone, since re-encoding it can
+ * rewrite the file with no visible change. It is still cut if the file is
+ * missing or is not `THUMBNAIL_WIDTH` wide.
  *
  * Changing a thumbnail means the PDF is stale too, so follow this with
  * `bun run resume:pdf`. It says so when it finishes.
@@ -29,11 +33,21 @@ import {
     writeManifest,
 } from './share-image-sources';
 
+/** Whether a thumbnail is already on disk at the width we cut to. */
+async function isCut(path: string): Promise<boolean> {
+    try {
+        return (await sharp(path).metadata()).width === THUMBNAIL_WIDTH;
+    }
+    catch {
+        return false;
+    }
+}
+
 async function main(): Promise<void> {
     const manifest = await readManifest();
     const entries = Object.entries(manifest);
 
-    console.log(`Re-cutting ${entries.length} resume thumbnail${entries.length === 1 ? '' : 's'}...\n`);
+    console.log(`Checking ${entries.length} resume thumbnail${entries.length === 1 ? '' : 's'}...\n`);
 
     const updated: Manifest = {};
     let changed = 0;
@@ -53,17 +67,20 @@ async function main(): Promise<void> {
 
         const hash = sha256(fetched.bytes);
 
-        await sharp(fetched.bytes)
-            .resize({ width: THUMBNAIL_WIDTH })
-            .png({ compressionLevel: 9 })
-            .toFile(resolve(THUMBNAIL_DIR, name));
+        const path = resolve(THUMBNAIL_DIR, name);
+        const recut = hash !== entry.sha256 || !(await isCut(path));
 
-        const { width, height } = await sharp(resolve(THUMBNAIL_DIR, name)).metadata();
-        const moved = hash !== entry.sha256;
+        if (recut) {
+            await sharp(fetched.bytes)
+                .resize({ width: THUMBNAIL_WIDTH })
+                .png({ compressionLevel: 9 })
+                .toFile(path);
+            changed++;
+        }
 
-        if (moved) changed++;
+        const { width, height } = await sharp(path).metadata();
 
-        console.log(`  ${moved ? 'new ' : 'same'}  ${name}  ${width}x${height}\n        ${entry.source}`);
+        console.log(`  ${recut ? 'cut ' : 'same'}  ${name}  ${width}x${height}\n        ${entry.source}`);
         updated[name] = { source: entry.source, sha256: hash };
     }
 
@@ -76,7 +93,7 @@ async function main(): Promise<void> {
     }
 
     if (changed > 0) {
-        console.log(`\n${changed} thumbnail${changed === 1 ? '' : 's'} came from new art. `
+        console.log(`\n${changed} thumbnail${changed === 1 ? ' was' : 's were'} re-cut. `
             + 'Run `bun run resume:pdf` so the PDF carries it too.');
     }
     else if (failed === 0) {
