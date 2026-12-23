@@ -27,13 +27,13 @@ local.
 
 ### After a project restyles its share card
 
-    bun run resume:thumbnails   # re-cut every thumbnail, re-record the hashes
+    bun run resume:thumbnails   # re-cut thumbnails whose art changed, re-record the hashes
     bun run resume:pdf          # the PDF carries the thumbnails, so reprint it
 
 Commit the thumbnails, the manifest and the PDF together. Cut the thumbnails
 with the project's own sharp — `bun run resume:thumbnails`, never an ad-hoc
 script run from outside the repo, which picks up a different libvips and
-rewrites all five with no visible change.
+rewrites thumbnails with no visible change.
 
 ## The resume
 
